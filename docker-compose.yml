@@ -1,0 +1,116 @@
+# OwlInsight on one server: the web client, gateway, login and two analysis services.
+# Settings come from .env (copy .env.example). Only Caddy is reachable from outside.
+name: owlinsight
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    options: { max-size: 10m, max-file: "5" }
+
+x-analysis: &analysis
+  <<: *service
+  # Running analyses get 90 seconds to finish when the service is updated
+  stop_grace_period: 120s
+  mem_limit: 2g
+
+# Bedrock access comes from the server's role, so there is no AWS key here
+x-analysis-env: &analysis-env
+  SPRING_PROFILES_ACTIVE: aws
+  JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=70
+  MONGODB_URI: ${MONGODB_URI:?}
+
+services:
+  web:
+    <<: *service
+    build:
+      context: ${REPOS_DIR:-..}/OwlInsight_Client
+      dockerfile_inline: |
+        FROM node:22-alpine AS build
+        WORKDIR /app
+        COPY package*.json ./
+        RUN npm ci
+        COPY . .
+        RUN npx ng build
+        FROM caddy:2.11.9-alpine
+        COPY --from=build /app/dist/owlinsight-client/browser /srv
+    ports: [ "80:80", "443:443" ]
+    environment:
+      SITE_HOST: ${SITE_HOST:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+
+  gateway:
+    <<: *service
+    build: ${REPOS_DIR:-..}/OwlInsight_API_Gateway
+    mem_limit: 768m
+    environment:
+      SPRING_PROFILES_ACTIVE: aws
+      KEYCLOAK_ISSUER_URI: https://${SITE_HOST}/realms/owlinsight-security
+      # Read the signing keys inside the network; the issuer above is still checked in every token
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI: http://keycloak:8080/realms/owlinsight-security/protocol/openid-connect/certs
+      CORS_ALLOWED_ORIGINS: https://${SITE_HOST}
+      ENGLISH_ANALYSIS_URL: http://english:8081
+      JAVA_ANALYSIS_URL: http://java:8082
+      # Not part of this setup: the client does not use it, and Caddy does not forward its path
+      ANALYSIS_PROFILE_URL: http://analysis-profile:8080
+
+  english:
+    <<: *analysis
+    build: ${REPOS_DIR:-..}/OwlInsight_English_Language_Service
+    mem_limit: 2500m # reads the whole scanned book when indexing
+    environment:
+      <<: *analysis-env
+    volumes:
+      - english-cache:/app/.rag-cache # the book's recognized text
+
+  java:
+    <<: *analysis
+    build: ${REPOS_DIR:-..}/OwlInsight_Java_Language_Service
+    environment:
+      <<: *analysis-env
+    volumes:
+      - java-cache:/app/.rag-cache
+
+  keycloak:
+    <<: *service
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: [ start, --import-realm ] # imports the realm only when it does not exist yet
+    mem_limit: 1250m
+    # The admin console is reachable only on the server itself, through a Session Manager tunnel
+    ports: [ "127.0.0.1:8180:8080" ]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?}
+      KC_HOSTNAME: https://${SITE_HOST}
+      KC_HOSTNAME_ADMIN: http://localhost:8180
+      KC_HTTP_ENABLED: "true" # only inside the network; Caddy adds HTTPS
+      KC_PROXY_HEADERS: xforwarded
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
+      SITE_ORIGIN: https://${SITE_HOST} # used in the realm file
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    depends_on:
+      keycloak-db: { condition: service_healthy }
+
+  keycloak-db:
+    <<: *service
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?}
+    volumes:
+      - keycloak-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [ CMD-SHELL, pg_isready -U keycloak ]
+      interval: 5s
+      retries: 20
+
+volumes:
+  caddy-data:
+  keycloak-db:
+  english-cache:
+  java-cache:

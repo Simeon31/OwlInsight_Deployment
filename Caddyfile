@@ -1,0 +1,35 @@
+# One address for everything, so the browser needs no cross-origin access.
+{$SITE_HOST} {
+	encode
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+
+	@api path /api/analyses /api/analyses/* /api/java-analyses /api/java-analyses/*
+	handle @api {
+		reverse_proxy {$GATEWAY:gateway:9000}
+	}
+	handle /api/* {
+		respond 404
+	}
+
+	# Login pages. /admin is left out on purpose.
+	@login path /realms/* /resources/*
+	handle @login {
+		reverse_proxy {$KEYCLOAK:keycloak:8080}
+	}
+
+	handle /config.json {
+		header Content-Type application/json
+		header Cache-Control no-store
+		respond `{"apiUrl":"","keycloak":{"url":"https://{$SITE_HOST}","realm":"owlinsight-security","clientId":"owlinsight-client"}}`
+	}
+
+	handle {
+		root {$WEB_ROOT:/srv}
+		try_files {path} /index.html
+		file_server
+	}
+}

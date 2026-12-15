@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  OwlInsight test server for about one month and a small group of users: one EC2 instance that runs everything with
+  Docker Compose, allowed to call Amazon Bedrock. Deleting the stack deletes the server and the accounts stored on it.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: Ubuntu 24.04 (amd64) image. Keep the same value when updating the stack; another one replaces the server.
+  InstanceType:
+    Type: String
+    Default: m7i-flex.large
+    Description: The largest type that the AWS Free plan allows.
+
+Resources:
+  ServerRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the services call Bedrock without a stored key, and lets the owner open a shell without SSH.
+        must:
+          - Allow only models in this Region, because users' text must stay in the EU.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: call-bedrock-models
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/qwen.qwen3-235b-a22b-2507-v1:0
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0
+
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [ !Ref ServerRole ]
+
+  WebAccess:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: A public website, so ports 80 and 443 are open to everyone. Port 80 is needed for the certificate and redirects.
+        must:
+          - Never open another port. Use Session Manager instead of SSH.
+    Properties:
+      GroupDescription: OwlInsight website
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS }
+
+  Server:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: One server is enough for a short test with few users.
+        must:
+          - Keep the hop limit at 2, or the containers cannot get the role's credentials.
+          - Changing ImageId or UserData can replace or restart the server. The accounts live on its disk.
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ServerProfile
+      SecurityGroupIds: [ !GetAtt WebAccess.GroupId ]
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: { VolumeSize: 40, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          # 8 GB of memory is little for building the images, so add swap
+          fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+          echo '/swapfile none swap sw 0 0' >> /etc/fstab
+          apt-get update
+          apt-get install -y docker.io docker-compose-v2 docker-buildx git git-lfs unattended-upgrades
+          git lfs install --system
+          install -d -o ubuntu -g ubuntu /opt/owlinsight
+          usermod -aG docker ubuntu
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName }
+
+  Address:
+    Type: AWS::EC2::EIP
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The address stays the same when the server is stopped at night.
+    Properties:
+      Domain: vpc
+
+  AddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Address.AllocationId
+      InstanceId: !Ref Server
+
+Outputs:
+  PublicAddress:
+    Description: Point the site's name at this address.
+    Value: !GetAtt Address.PublicIp
+  ServerId:
+    Value: !Ref Server

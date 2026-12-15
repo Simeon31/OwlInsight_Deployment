@@ -1,0 +1,7 @@
+{
+  "BudgetName": "owlinsight-credit",
+  "BudgetType": "COST",
+  "TimeUnit": "MONTHLY",
+  "BudgetLimit": { "Amount": "100", "Unit": "USD" },
+  "CostTypes": { "IncludeCredit": false }
+}

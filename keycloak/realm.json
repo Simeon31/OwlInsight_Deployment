@@ -1,0 +1,27 @@
+{
+  "realm": "owlinsight-security",
+  "displayName": "OwlInsight",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "bruteForceProtected": true,
+  "passwordPolicy": "length(12)",
+  "clients": [
+    {
+      "clientId": "owlinsight-client",
+      "name": "OwlInsight web client",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [ "${SITE_ORIGIN}/*" ],
+      "webOrigins": [ "${SITE_ORIGIN}" ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "${SITE_ORIGIN}/*"
+      }
+    }
+  ]
+}
