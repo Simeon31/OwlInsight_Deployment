@@ -18,8 +18,10 @@ Parameters:
     Description: The largest type that the AWS Free plan allows.
   GitHubOwner:
     Type: String
-    Default: Simeon31
-    Description: GitHub account whose repositories may deploy. Repository names are listed in DeployRole.
+    Default: Simeon31@79399640
+    Description: >-
+      GitHub account whose repositories may deploy, as name@id: GitHub's tokens name the account and each
+      repository with their numeric IDs. Repositories are listed in DeployRole.
 
 Resources:
   ServerRole:
@@ -176,12 +178,14 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # GitHub's subject format: repo:<owner>@<owner id>/<repository>@<repository id>:environment:<name>.
+                # The IDs stay the same when a repository is renamed, and a deleted name cannot be taken over.
                 token.actions.githubusercontent.com:sub:
-                  - !Sub repo:${GitHubOwner}/OwlInsight_Client:environment:production
-                  - !Sub repo:${GitHubOwner}/Owlinsight_API_Gateway:environment:production
-                  - !Sub repo:${GitHubOwner}/OwlInsight_English_Language_Service:environment:production
-                  - !Sub repo:${GitHubOwner}/OwlInsight_Java_Language_Analysis_Service:environment:production
-                  - !Sub repo:${GitHubOwner}/OwlInsight_Deployment:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_Client@1416678269:environment:production
+                  - !Sub repo:${GitHubOwner}/Owlinsight_API_Gateway@1478034429:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_English_Language_Service@1456583339:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_Java_Language_Analysis_Service@1496302418:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_Deployment@1496427196:environment:production
       MaxSessionDuration: 3600
       Policies:
         - PolicyName: run-deploy-command
