@@ -1,0 +1,41 @@
+# Release a commit that CI already published, by hand: to redeploy, or to go back to an earlier version.
+# The commit's image must exist: every push to main publishes ghcr.io/simeon31/owlinsight-<service>:<commit>.
+name: Deploy a published commit
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service
+        type: choice
+        options: [ web, gateway, english, java ]
+      tag:
+        description: Full commit hash (40 characters) from that service's repository
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Commit format
+        env:
+          TAG: ${{ inputs.tag }}
+        run: '[[ "$TAG" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Give the full 40-character commit hash"; exit 1; }'
+
+  release:
+    needs: check
+    uses: ./.github/workflows/release.yml
+    with:
+      service: ${{ inputs.service }}
+      build: false
+      publish: true
+      tag: ${{ inputs.tag }}
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      id-token: write
+    secrets: inherit

@@ -1,0 +1,12 @@
+# Weekly update proposals for the actions and the images in docker-compose.yml
+version: 2
+updates:
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions:
+        patterns: [ "*" ]
