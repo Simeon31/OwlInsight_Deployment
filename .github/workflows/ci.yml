@@ -1,0 +1,57 @@
+# Checks this repository's files, and on main releases them to the server (compose file, Caddyfile, realm, scripts)
+name: CI/CD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Shell scripts
+        run: shellcheck --severity=warning ./*.sh
+
+      - name: Compose file
+        run: |
+          cp .env.example .env
+          sed -i -e 's|^SITE_HOST=.*|SITE_HOST=ci.example.com|' -e 's|^MONGODB_URI=.*|MONGODB_URI=mongodb://ci|' \
+            -e 's|^KEYCLOAK_DB_PASSWORD=.*|KEYCLOAK_DB_PASSWORD=ci|' -e 's|^KEYCLOAK_ADMIN_PASSWORD=.*|KEYCLOAK_ADMIN_PASSWORD=ci|' .env
+          docker compose config --quiet
+
+      - name: Caddyfile
+        run: docker run --rm -e SITE_HOST=ci.example.com -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Server template
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint server.yaml
+
+      - name: Workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+  release:
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release.yml
+    with:
+      service: config
+      publish: true
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      id-token: write
+    secrets: inherit

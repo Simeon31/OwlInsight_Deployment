@@ -1,5 +1,7 @@
 # OwlInsight on one server: the web client, gateway, login and two analysis services.
 # Settings come from .env (copy .env.example). Only Caddy is reachable from outside.
+# The four app images are built and published by each repository's CI. <SERVICE>_TAG in .env is the commit that runs;
+# deploy.sh sets it. Without one, the latest image from main is used.
 name: owlinsight
 
 x-service: &service
@@ -13,6 +15,12 @@ x-analysis: &analysis
   stop_grace_period: 120s
   mem_limit: 2g
 
+x-spring-health: &spring-health
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 180s
+
 # Bedrock access comes from the server's role, so there is no AWS key here
 x-analysis-env: &analysis-env
   SPRING_PROFILES_ACTIVE: aws
@@ -22,28 +30,25 @@ x-analysis-env: &analysis-env
 services:
   web:
     <<: *service
-    build:
-      context: ${REPOS_DIR:-..}/OwlInsight_Client
-      dockerfile_inline: |
-        FROM node:22-alpine AS build
-        WORKDIR /app
-        COPY package*.json ./
-        RUN npm ci
-        COPY . .
-        RUN npx ng build
-        FROM caddy:2.11.9-alpine
-        COPY --from=build /app/dist/owlinsight-client/browser /srv
+    image: ghcr.io/simeon31/owlinsight-web:${WEB_TAG:-main}
     ports: [ "80:80", "443:443" ]
     environment:
       SITE_HOST: ${SITE_HOST:?}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
+    healthcheck:
+      test: [ CMD, wget, -q, -O, /dev/null, http://127.0.0.1:2019/config/ ] # Caddy's admin endpoint, inside the container only
+      interval: 10s
+      retries: 6
 
   gateway:
     <<: *service
-    build: ${REPOS_DIR:-..}/OwlInsight_API_Gateway
+    image: ghcr.io/simeon31/owlinsight-gateway:${GATEWAY_TAG:-main}
     mem_limit: 768m
+    healthcheck:
+      <<: *spring-health
+      test: [ CMD, curl, -fsS, -o, /dev/null, http://localhost:9000/actuator/health/readiness ]
     environment:
       SPRING_PROFILES_ACTIVE: aws
       KEYCLOAK_ISSUER_URI: https://${SITE_HOST}/realms/owlinsight-security
@@ -57,8 +62,11 @@ services:
 
   english:
     <<: *analysis
-    build: ${REPOS_DIR:-..}/OwlInsight_English_Language_Service
-    mem_limit: 2500m # reads the whole scanned book when indexing
+    image: ghcr.io/simeon31/owlinsight-english:${ENGLISH_TAG:-main}
+    mem_limit: 2500m # indexing reads the whole book at once
+    healthcheck:
+      <<: *spring-health
+      test: [ CMD, curl, -fsS, -o, /dev/null, http://localhost:8081/actuator/health/readiness ]
     environment:
       <<: *analysis-env
     volumes:
@@ -66,7 +74,10 @@ services:
 
   java:
     <<: *analysis
-    build: ${REPOS_DIR:-..}/OwlInsight_Java_Language_Service
+    image: ghcr.io/simeon31/owlinsight-java:${JAVA_TAG:-main}
+    healthcheck:
+      <<: *spring-health
+      test: [ CMD, curl, -fsS, -o, /dev/null, http://localhost:8082/actuator/health/readiness ]
     environment:
       <<: *analysis-env
     volumes:

@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   OwlInsight test server for about one month and a small group of users: one EC2 instance that runs everything with
-  Docker Compose, allowed to call Amazon Bedrock. Deleting the stack deletes the server and the accounts stored on it.
+  Docker Compose, allowed to call Amazon Bedrock, and released to from GitHub Actions through one fixed command.
+  Deleting the stack deletes the server and the accounts stored on it.
 
 Metadata:
   AWSToolsMetrics:
@@ -15,6 +16,10 @@ Parameters:
     Type: String
     Default: m7i-flex.large
     Description: The largest type that the AWS Free plan allows.
+  GitHubOwner:
+    Type: String
+    Default: Simeon31
+    Description: GitHub account whose repositories may deploy. Repository names are listed in DeployRole.
 
 Resources:
   ServerRole:
@@ -110,9 +115,95 @@ Resources:
       AllocationId: !GetAtt Address.AllocationId
       InstanceId: !Ref Server
 
+  # Releases from GitHub Actions: a workflow approved in a repository's "production" environment gets short-lived
+  # credentials for DeployRole, which may only run the owlinsight-deploy command on this server.
+  GitHubIdentity:
+    Type: AWS::IAM::OIDCProvider
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets GitHub Actions get short-lived AWS credentials, so no AWS key is stored in GitHub.
+        must:
+          - Only one provider for this URL can exist in the account. Import an existing one rather than adding a second.
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [ sts.amazonaws.com ]
+
+  DeployCommand:
+    Type: AWS::SSM::Document
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The only thing a release may do on the server. Fixed inputs instead of free shell commands.
+        must:
+          - Keep allowedValues and allowedPattern. They stop a workflow from running anything else as root.
+    Properties:
+      Name: owlinsight-deploy # the workflows use this name
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: "2.2"
+        description: Release one OwlInsight service, or the deployment configuration, at a given commit.
+        parameters:
+          service:
+            type: String
+            allowedValues: [ web, gateway, english, java, config ]
+          tag:
+            type: String
+            description: Full commit hash
+            allowedPattern: ^[0-9a-f]{40}$
+        mainSteps:
+          - action: aws:runShellScript
+            name: deploy
+            inputs:
+              timeoutSeconds: "1500"
+              runCommand:
+                - sudo -u ubuntu -H /opt/owlinsight/OwlInsight_Deployment/deploy.sh '{{ service }}' '{{ tag }}'
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Used by the release workflows. It can only start the deploy command on this server and read the result.
+        must:
+          - Trust only jobs in a listed repository's production environment, which needs the owner's approval.
+          - Never allow AWS-RunShellScript or other documents.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Ref GitHubIdentity }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${GitHubOwner}/OwlInsight_Client:environment:production
+                  - !Sub repo:${GitHubOwner}/Owlinsight_API_Gateway:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_English_Language_Service:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_Java_Language_Analysis_Service:environment:production
+                  - !Sub repo:${GitHubOwner}/OwlInsight_Deployment:environment:production
+      MaxSessionDuration: 3600
+      Policies:
+        - PolicyName: run-deploy-command
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Server}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${DeployCommand}
+              # These actions cannot be limited to one resource
+              - Effect: Allow
+                Action: [ ssm:GetCommandInvocation, ec2:DescribeInstances ]
+                Resource: "*"
+
 Outputs:
   PublicAddress:
     Description: Point the site's name at this address.
     Value: !GetAtt Address.PublicIp
   ServerId:
     Value: !Ref Server
+  DeployRoleArn:
+    Description: Store as the AWS_DEPLOY_ROLE_ARN secret of each repository's production environment.
+    Value: !GetAtt DeployRole.Arn

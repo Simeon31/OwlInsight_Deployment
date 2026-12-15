@@ -1,0 +1,173 @@
+# Shared release pipeline, called by every OwlInsight repository after its own tests pass:
+#   image:  build the container image, scan it, and on main publish it to ghcr.io, tagged with the commit
+#   deploy: after approval in the "production" environment, run that exact image on the server
+# The server is reached through AWS Systems Manager with short-lived credentials (GitHub OIDC): there is no SSH
+# and no stored AWS key. The role may only run the owlinsight-deploy command on the one server.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "web, gateway, english, java, or config (this repository's own files)"
+        type: string
+        required: true
+      build:
+        description: Build and scan the image. Off when only deploying a published commit.
+        type: boolean
+        default: true
+      lfs:
+        description: The repository stores files with Git LFS
+        type: boolean
+        default: false
+      publish:
+        description: Push the image to ghcr.io and deploy it
+        type: boolean
+        default: false
+      tag:
+        description: Commit to deploy. Empty means the commit that started the run.
+        type: string
+        default: ""
+
+permissions: {}
+
+env:
+  SITE_URL: https://owlinsight.duckdns.org
+  AWS_REGION: eu-north-1
+
+jobs:
+  image:
+    if: inputs.build && inputs.service != 'config'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write          # push to ghcr.io (used only when publishing)
+      security-events: write   # scan results in the Security tab
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: ${{ inputs.lfs }}
+
+      - name: Image name
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/owlinsight-${{ inputs.service }}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.name.outputs.image }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ inputs.service }}
+          cache-to: type=gha,scope=${{ inputs.service }},mode=max
+
+      # The release fails on critical vulnerabilities that already have a fix; all others are reported only
+      - name: Scan for critical vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.name.outputs.image }}:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Report high and critical vulnerabilities
+        if: always() && steps.name.outcome == 'success'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.name.outputs.image }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy.sarif
+          skip-setup-trivy: true
+
+      - name: Upload the scan to the Security tab
+        if: always() && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: image-${{ inputs.service }}
+
+      - name: Log in to ghcr.io
+        if: inputs.publish
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Built again from the cache, now with a software bill of materials and build provenance attached
+      - name: Publish
+        if: inputs.publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}:${{ github.sha }}
+            ${{ steps.name.outputs.image }}:main
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ inputs.service }}
+          sbom: true
+          provenance: mode=max
+
+  deploy:
+    needs: image
+    # Runs after a successful build, or without one for config and for redeploying a published commit
+    if: always() && inputs.publish && (needs.image.result == 'success' || needs.image.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: ${{ env.SITE_URL }}
+    # One release at a time per repository; the server also queues releases from different repositories
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      id-token: write   # exchange GitHub's token for short-lived AWS credentials
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: deploy-${{ inputs.service }}-${{ github.run_id }}
+
+      - name: Deploy on the server
+        env:
+          SERVICE: ${{ inputs.service }}
+          TAG: ${{ inputs.tag || github.sha }}
+        run: |
+          set -euo pipefail
+          instance=$(aws ec2 describe-instances --filters Name=tag:Name,Values=owlinsight Name=instance-state-name,Values=running \
+            --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          [ "$instance" != None ] || { echo "::error::The server is not running. Start it first."; exit 1; }
+          command=$(aws ssm send-command --instance-ids "$instance" --document-name owlinsight-deploy \
+            --parameters "service=$SERVICE,tag=$TAG" --comment "$GITHUB_REPOSITORY run $GITHUB_RUN_ID" \
+            --query Command.CommandId --output text)
+          echo "Command $command on $instance: deploy $SERVICE at $TAG"
+          for _ in $(seq 180); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$command" --instance-id "$instance" --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$command" --instance-id "$instance" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text
+          [ "$status" = Success ] || { echo "::error::Deployment ended with status $status. The server kept or restored the previous version."; exit 1; }
+
+      - name: Check the site from outside
+        run: |
+          set -euo pipefail
+          check() { # path, expected status
+            for _ in $(seq 20); do
+              status=$(curl -s -o /dev/null -w '%{http_code}' "$SITE_URL$1" || true)
+              [ "$status" = "$2" ] && { echo "ok      $1 ($status)"; return; }
+              sleep 3
+            done
+            echo "::error::$1 answered $status, expected $2"; exit 1
+          }
+          check / 200
+          check /realms/owlinsight-security/.well-known/openid-configuration 200
+          check /api/analyses 401
