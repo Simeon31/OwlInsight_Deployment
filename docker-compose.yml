@@ -109,7 +109,7 @@ services:
 
   keycloak-db:
     <<: *service
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: keycloak
       POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?}
