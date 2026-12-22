@@ -85,7 +85,7 @@ services:
 
   keycloak:
     <<: *service
-    image: quay.io/keycloak/keycloak:26.8.2
+    image: quay.io/keycloak/keycloak:26.8.4
     command: [ start, --import-realm ] # imports the realm only when it does not exist yet
     mem_limit: 1250m
     # The admin console is reachable only on the server itself, through a Session Manager tunnel
